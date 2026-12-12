@@ -1,0 +1,117 @@
+name: Weather
+
+on:
+  workflow_dispatch:
+
+# 同一时间只跑一个实例；连点靠 app.py 的 60 秒冷却挡，这里不取消在跑的
+concurrency:
+  group: weather
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write            # 末尾清理历史运行记录要用
+
+jobs:
+  weather:
+    runs-on: ubuntu-24.04          # 固定标签比 ubuntu-latest 稳定，镜像拉起也快
+    timeout-minutes: 5             # 正常 30-50 秒；超 5 分钟基本是卡死，别白占 8 分钟
+    env:
+      TZ: Asia/Shanghai            # 只影响日志时间戳，取数时区由 localTime=true 决定
+      PYTHONUNBUFFERED: "1"        # 日志实时可见
+      MPLCONFIGDIR: /tmp/mplcache  # matplotlib 字体索引固定落盘，配合缓存复用
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1           # 只取一个 commit
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      # 字体和 matplotlib 字体索引一起缓存：命中后 apt 那 25-40 秒完全不发生。
+      # key 不掺 requirements 哈希 —— 依赖变了不代表字体要重扫，掺进去等于白白重扫 5-8 秒。
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.fonts
+            /tmp/mplcache
+          key: font-mpl-${{ runner.os }}-py312-wqy
+
+      # 幂等：缓存命中就只有一次 stat，缓存坏了会自动重装，不会静默出方块
+      - name: 中文字体
+        run: |
+          mkdir -p ~/.fonts /tmp/mplcache
+          if [ ! -f ~/.fonts/wqy-zenhei.ttc ]; then
+            sudo apt-get update -qq -o Acquire::ForceIPv4=true
+            sudo apt-get install -y -qq --no-install-recommends fonts-wqy-zenhei
+            cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc ~/.fonts/
+          fi
+          # 缓存恢复的字体要重建 fontconfig 索引，matplotlib 靠 fc-list 发现它
+          fc-cache -f ~/.fonts >/dev/null 2>&1 || true
+          ls -l ~/.fonts/wqy-zenhei.ttc
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements.txt
+
+      - name: 安装依赖
+        # 显式指定 setup-python 那个解释器：免得 uv 落到 /usr/bin/python3 上撞 PEP 668
+        run: uv pip install --system --python "$(command -v python)" -r requirements.txt
+
+      - name: 运行天气脚本
+        env:
+          # 企业微信：BASE_URL 指向自己的服务器反代（Runner 出口 IP 不在可信 IP 里）
+          WECOM_CORPID:      ${{ secrets.WECOM_CORPID }}
+          WECOM_CORPSECRET:  ${{ secrets.WECOM_CORPSECRET }}
+          WECOM_AGENTID:     ${{ secrets.WECOM_AGENTID }}
+          WECOM_BASE_URL:    ${{ secrets.WECOM_BASE_URL }}
+          WECOM_PROXY_TOKEN: ${{ secrets.WECOM_PROXY_TOKEN }}
+          # 可选：推送对象 UserID；留空或不建这个 Secret = @all
+          WECOM_TOUSER:      ${{ secrets.WECOM_TOUSER }}
+          # 和风天气
+          QWEATHER_PRIVATE_KEY:  ${{ secrets.QWEATHER_PRIVATE_KEY }}
+          QWEATHER_KEY_ID:       ${{ secrets.QWEATHER_KEY_ID }}
+          QWEATHER_PROJECT_ID:   ${{ secrets.QWEATHER_PROJECT_ID }}
+          QWEATHER_DEVELOPER_ID: ${{ secrets.QWEATHER_DEVELOPER_ID }}
+          QWEATHER_API_HOST:     ${{ secrets.QWEATHER_API_HOST }}
+        run: python weather.py
+
+      # 脚本失败时把原因写进 /tmp/wx_reason.txt，这里统一发一条，避免两条重复消息
+      - name: 失败推送（含原因）
+        if: failure()
+        env:
+          CORPID:     ${{ secrets.WECOM_CORPID }}
+          CORPSECRET: ${{ secrets.WECOM_CORPSECRET }}
+          AGENTID:    ${{ secrets.WECOM_AGENTID }}
+          BASE:       ${{ secrets.WECOM_BASE_URL }}
+          PTOKEN:     ${{ secrets.WECOM_PROXY_TOKEN }}
+          TOUSER:     ${{ secrets.WECOM_TOUSER }}
+        run: |
+          if [ -f /tmp/wx_reason.txt ]; then
+            REASON=$(tr '\n' ' ' < /tmp/wx_reason.txt | cut -c1-400)
+          else
+            REASON="失败发生在天气脚本之外（装依赖 / 装字体 / 上传），详见日志。"
+          fi
+          TOKEN=$(curl -sS -m 10 "$BASE/cgi-bin/gettoken?corpid=$CORPID&corpsecret=$CORPSECRET" \
+                  -H "X-Proxy-Token: $PTOKEN" | jq -r '.access_token // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "取 access_token 失败，失败消息发不出去（代理或凭据有问题）"
+            exit 0
+          fi
+          jq -n --arg c "$REASON" --arg a "${AGENTID:-0}" --arg t "${TOUSER:-@all}" \
+                --arg u "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            '{touser:$t, msgtype:"text", agentid:($a|tonumber),
+              text:{content:("❌ 天气任务失败\n" + $c + "\n日志：" + $u)}}' > /tmp/wx_body.json
+          curl -sS -m 10 -X POST "$BASE/cgi-bin/message/send?access_token=$TOKEN" \
+            -H "Content-Type: application/json" -H "X-Proxy-Token: $PTOKEN" \
+            -d @/tmp/wx_body.json
+          echo
+
+      - name: 清理历史运行记录
+        if: always()
+        uses: Mattraks/delete-workflow-runs@main
+        with:
+          retain_days: 3
+          keep_minimum_runs: 2

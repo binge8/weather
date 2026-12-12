@@ -1,0 +1,5 @@
+# Actions 里 pip 缓存的依据文件；版本不锁小版本，避免缓存频繁失效
+requests>=2.31
+PyJWT>=2.8
+cryptography>=42
+matplotlib>=3.8
